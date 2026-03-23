@@ -4,7 +4,7 @@ This module implements the core logic that:
 1. Loads the agent-creator and workflow-creator Skills
 2. Uses LLM to interpret natural-language requests
 3. Generates YAML + Python artefacts
-4. Runs validation scripts
+4. Runs validation (in-process)
 5. Persists results
 """
 
@@ -12,8 +12,6 @@ from __future__ import annotations
 
 import json
 import logging
-import subprocess
-import sys
 import textwrap
 from pathlib import Path
 
@@ -60,44 +58,117 @@ def _load_skill_resource(name: str, resource_path: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Validation helpers
+# Validation helpers (in-process – avoids subprocess crash on --reload)
 # ---------------------------------------------------------------------------
 
-def _run_validation_script_sync(skill_name: str, script_name: str, target_dir: str) -> ValidationResult:
-    """Run a validation script from a skill's scripts/ directory (synchronous)."""
-    script_path = SKILLS_DIR / skill_name / "scripts" / script_name
-    if not script_path.exists():
-        return ValidationResult(valid=False, errors=[f"Validation script not found: {script_path}"])
+def _validate_agent_in_process(agent_dir: str) -> ValidationResult:
+    """Validate agent artefacts directly (no subprocess)."""
+    import ast
+    errors: list[str] = []
+    agent_path = Path(agent_dir)
 
-    try:
-        result = subprocess.run(
-            [sys.executable, str(script_path), target_dir],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            cwd=str(SKILLS_DIR / skill_name),
-        )
-        stdout = result.stdout.strip()
-        if not stdout:
-            stderr_msg = result.stderr.strip()[:500] if result.stderr else "no output"
-            return ValidationResult(
-                valid=False,
-                errors=[f"Validation script returned no output (exit={result.returncode}): {stderr_msg}"],
-            )
-        data = json.loads(stdout)
-        return ValidationResult(valid=data["valid"], errors=data.get("errors", []))
-    except subprocess.TimeoutExpired:
-        return ValidationResult(valid=False, errors=["Validation script timed out"])
-    except json.JSONDecodeError as exc:
-        return ValidationResult(valid=False, errors=[f"Validation output not valid JSON: {exc}. stdout={result.stdout[:200]}"])
-    except KeyError as exc:
-        return ValidationResult(valid=False, errors=[f"Validation output missing key: {exc}"])
+    yaml_path = agent_path / "agent.yaml"
+    if not yaml_path.exists():
+        errors.append("agent.yaml not found")
+    else:
+        try:
+            data = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                errors.append("agent.yaml must be a YAML mapping")
+            else:
+                for field in ("name", "description", "instructions", "model"):
+                    if field not in data:
+                        errors.append(f"Missing required field: {field}")
+                instructions = data.get("instructions", "")
+                if isinstance(instructions, str):
+                    if len(instructions) < 10:
+                        errors.append(f"Instructions too short ({len(instructions)} chars, min 10)")
+                    if len(instructions) > 32_000:
+                        errors.append(f"Instructions too long ({len(instructions)} chars, max 32000)")
+        except yaml.YAMLError as exc:
+            errors.append(f"YAML parse error: {exc}")
+
+    py_path = agent_path / "agent.py"
+    if not py_path.exists():
+        errors.append("agent.py not found")
+    else:
+        try:
+            ast.parse(py_path.read_text(encoding="utf-8"))
+        except SyntaxError as exc:
+            errors.append(f"Python syntax error in agent.py: {exc}")
+
+    return ValidationResult(valid=len(errors) == 0, errors=errors)
 
 
-async def _run_validation_script(skill_name: str, script_name: str, target_dir: str) -> ValidationResult:
-    """Run a validation script without blocking the event loop."""
-    import asyncio
-    return await asyncio.to_thread(_run_validation_script_sync, skill_name, script_name, target_dir)
+def _validate_workflow_in_process(workflow_dir: str) -> ValidationResult:
+    """Validate workflow artefacts directly (no subprocess)."""
+    import ast
+    errors: list[str] = []
+    wf_path = Path(workflow_dir)
+
+    yaml_path = wf_path / "workflow.yaml"
+    if not yaml_path.exists():
+        errors.append("workflow.yaml not found")
+    else:
+        try:
+            data = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                errors.append("workflow.yaml must be a YAML mapping")
+            else:
+                for field in ("name", "description", "start", "executors", "edges"):
+                    if field not in data:
+                        errors.append(f"Missing required field: {field}")
+
+                executors = data.get("executors", [])
+                edges = data.get("edges", [])
+                start = data.get("start", "")
+                executor_names = {e["name"] for e in executors if isinstance(e, dict) and "name" in e}
+
+                if start and start not in executor_names:
+                    errors.append(f"Start executor '{start}' not found in executor list")
+
+                for i, edge in enumerate(edges):
+                    if not isinstance(edge, dict):
+                        errors.append(f"Edge {i} is not a mapping")
+                        continue
+                    src = edge.get("source", "")
+                    tgt = edge.get("target", "")
+                    if src not in executor_names:
+                        errors.append(f"Edge {i}: source '{src}' not in executors")
+                    if tgt not in executor_names:
+                        errors.append(f"Edge {i}: target '{tgt}' not in executors")
+
+                # Check graph connectivity (BFS from start)
+                if start and executor_names and not errors:
+                    adj: dict[str, list[str]] = {n: [] for n in executor_names}
+                    for edge in edges:
+                        if isinstance(edge, dict):
+                            adj.setdefault(edge.get("source", ""), []).append(edge.get("target", ""))
+                    visited: set[str] = set()
+                    queue = [start]
+                    while queue:
+                        node = queue.pop(0)
+                        if node in visited:
+                            continue
+                        visited.add(node)
+                        queue.extend(adj.get(node, []))
+                    unreachable = executor_names - visited
+                    if unreachable:
+                        errors.append(f"Unreachable executors from '{start}': {sorted(unreachable)}")
+
+        except yaml.YAMLError as exc:
+            errors.append(f"YAML parse error: {exc}")
+
+    py_path = wf_path / "workflow.py"
+    if not py_path.exists():
+        errors.append("workflow.py not found")
+    else:
+        try:
+            ast.parse(py_path.read_text(encoding="utf-8"))
+        except SyntaxError as exc:
+            errors.append(f"Python syntax error in workflow.py: {exc}")
+
+    return ValidationResult(valid=len(errors) == 0, errors=errors)
 
 
 # ---------------------------------------------------------------------------
@@ -124,6 +195,13 @@ Guidelines:
   response format guidance, and safety guardrails.
 - description: One concise sentence
 - Always include out-of-scope handling in instructions
+
+IMPORTANT – Language Rule:
+- Detect the language of the user's request.
+- "description" and "instructions" MUST be written in the SAME language as the
+  user's request. If the user writes in Japanese, respond in Japanese. If in
+  English, respond in English.
+- "name" is always snake_case ASCII.
 """
 
 
@@ -197,8 +275,8 @@ async def _finalize_agent(definition: AgentDefinition) -> AgentCreateResponse:
     py_path = agent_dir / "agent.py"
     py_path.write_text(code, encoding="utf-8")
 
-    # Validate
-    validation = await _run_validation_script("agent-creator", "validate_agent.py", str(agent_dir))
+    # Validate (in-process to avoid subprocess crash during --reload)
+    validation = _validate_agent_in_process(str(agent_dir))
 
     return AgentCreateResponse(
         name=definition.name,
@@ -392,6 +470,13 @@ Guidelines:
   - "combine/merge" → fan-in edges
 - All executor names must be snake_case
 - Every executor must be reachable from start
+
+IMPORTANT – Language Rule:
+- Detect the language of the user's request.
+- "description" and all executor "instructions" MUST be written in the SAME
+  language as the user's request. If the user writes in Japanese, respond in
+  Japanese. If in English, respond in English.
+- "name" fields are always snake_case ASCII.
 """
 
 
@@ -482,8 +567,8 @@ async def _finalize_workflow(definition: WorkflowDefinition) -> WorkflowCreateRe
     # Auto-register agent-type executors as standalone agents
     _register_workflow_agents(definition)
 
-    # Validate
-    validation = await _run_validation_script("workflow-creator", "validate_workflow.py", str(wf_dir))
+    # Validate (in-process to avoid subprocess crash during --reload)
+    validation = _validate_workflow_in_process(str(wf_dir))
 
     return WorkflowCreateResponse(
         name=definition.name,

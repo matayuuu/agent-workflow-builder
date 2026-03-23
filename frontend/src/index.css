@@ -1271,8 +1271,8 @@ a:hover {
   background: var(--bg-card-solid);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
-  width: min(560px, 90vw);
-  max-height: 80vh;
+  width: min(640px, 92vw);
+  max-height: 85vh;
   display: flex;
   flex-direction: column;
   box-shadow: var(--shadow-lg);
@@ -1304,6 +1304,7 @@ a:hover {
   padding: 16px 20px;
   overflow-y: auto;
   flex: 1;
+  min-height: 0;
 }
 
 .log-popup-table {
@@ -1345,8 +1346,8 @@ a:hover {
   line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-word;
-  max-height: 300px;
-  overflow-y: auto;
+  max-height: none;
+  overflow-y: visible;
   color: var(--text);
 }
 

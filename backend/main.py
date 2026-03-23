@@ -50,7 +50,7 @@ app = FastAPI(
 # CORS for frontend
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://localhost:3000"],
+    allow_origins=["http://localhost:5173", "http://localhost:5174", "http://localhost:3000"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -377,7 +377,7 @@ async def run_workflow(name: str, body: dict):
             step_id += 1
 
             # Signal: entering node
-            yield f"data: {json.dumps({'type': 'node_enter', 'step': step_id, 'node': current_name, 'input': current_input[:200]})}\n\n"
+            yield f"data: {json.dumps({'type': 'node_enter', 'step': step_id, 'node': current_name, 'input': current_input[:2000]})}\n\n"
             await asyncio.sleep(0.5)
 
             # Actually process: use LLM for agent executors, simple transform for function executors
@@ -396,7 +396,7 @@ async def run_workflow(name: str, body: dict):
                 await asyncio.sleep(0.3)
 
             # Signal: node complete
-            yield f"data: {json.dumps({'type': 'node_complete', 'step': step_id, 'node': current_name, 'output': output[:500]})}\n\n"
+            yield f"data: {json.dumps({'type': 'node_complete', 'step': step_id, 'node': current_name, 'output': output[:5000]})}\n\n"
             await asyncio.sleep(0.3)
 
             # Traverse outgoing edges — evaluate conditions
